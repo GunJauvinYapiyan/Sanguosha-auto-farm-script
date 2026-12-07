@@ -19,7 +19,7 @@ var PANEL = {
     SOY_COOLDOWN_SEC: 600,            // 大豆成熟秒数（10分钟；长按减益为1080秒）
     CANE_COOLDOWN_SEC: 1800,          // 甘蔗成熟秒数（30分钟；长按减益为3600秒）
     CORN_COOLDOWN_SEC: 3600,          // 玉米成熟秒数（60分钟）
-    PUMPKIN_COOLDOWN_SEC: 7200,       // 南瓜成熟秒数（120分钟）
+    PUMPKIN_COOLDOWN_SEC: 5400,       // 南瓜成熟秒数（120分钟）
     FERTILE_INTERVAL_SEC: 120,        // 良田小麦成熟秒数（2分钟；长按减益为240秒）
     FACTORY_FEED_PULLS: 5,            // 鸡舍铡刀坊拖拽次数
     CHOP_FEED_PULLS: 6,               // 马厩铡刀坊拖拽次数
