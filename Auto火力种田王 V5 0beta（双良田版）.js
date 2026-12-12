@@ -309,9 +309,15 @@ var CORN_SWEEP = {
 var calibStorage = storages.create('wheat_farm_calib');
 var uiStorage = storages.create('wheat_farm_ui_v5');
 
+var CALIB_DIR = '/sdcard/wheat_farm_calib/';
+files.ensureDir(CALIB_DIR);
+var REF_PRIMARY_PATH = CALIB_DIR + 'ref_primary.png';
+var REF_BACKUP_PATH = CALIB_DIR + 'ref_backup.png';
+
 var chickenCalibrated = !!calibStorage.get('chickenCalibrated', false);
 var ranchCalibrated = !!calibStorage.get('ranchCalibrated', false);
 var fertileCalibrated = !!calibStorage.get('fertileCalibrated', false);
+var refCalibrated = !!calibStorage.get('refCalibrated', false);
 if (chickenCalibrated) {
     CONFIG.eggSlotInWarehouse = calibStorage.get('eggSlot', null);
     CONFIG.eggSellBtn = calibStorage.get('eggBtn', null);
@@ -586,13 +592,20 @@ function clickCenterTile(x, y) {
     centerTouched = true;
 }
 
-// ================= 双轨参考图（主田参考图 referencePatch 与 良田参考图 fertileReferencePatch 严格独立） =================
+// ================= 双轨参考图（主田主/备双参考图 与 良田参考图 fertileReferencePatch 严格独立） =================
 var ctrlWin = null;
-var referencePatch = null;
+var referencePatch = null;          // 兼容旧引用：指向当前主参考图
+var primaryReferencePatch = null;   // 主参考图（默认优先比对）
+var backupReferencePatch = null;    // 备用参考图（右鸡舍旋转后的基准）
+var activeRefIsBackup = false;      // 当前运行轮次是否已自动切换为备用参考图（重启/重置后恢复为 false）
 var REF_REGION = [1606, 354, 106, 78];
 var DRIFT_SEARCH_MARGIN = 40;
-var RECOVER_MAX_ATTEMPTS = 6;      // 回中连续失败上限（遇到断线弹窗不计入），超过则暂停，避免无限盲点
-var BUBBLE_MAX_OFFSET_PX = 15;     // 点建筑菜单前允许的基准图偏移像素，超过则不点（防误点旋转/移动）
+var MAX_NORMAL_RECOVER = 10;        // 常规断线回中最多尝试10次
+var MAX_OFFLINE_RECOVER = 10;       // 断网回中最多尝试10次，再失败则暂停脚本
+var OFFLINE_ENTRY_BTN = [1980, 800];
+var OFFLINE_WAIT_AFTER_ENTRY_MS = 20000;
+var OFFLINE_WAIT_AFTER_EXIT_MS = 8000;
+var BUBBLE_MAX_OFFSET_PX = 15;      // 点建筑菜单前允许的基准图偏移像素，超过则不点（防误点旋转/移动）
 
 var fertileReferencePatch = null;
 var FERTILE_REF_REGION = [
@@ -603,11 +616,47 @@ var FERTILE_REF_REGION = [
 ];
 var FERTILE_DRIFT_MARGIN = 35;
 
+function getActiveReferencePatch() {
+    if (activeRefIsBackup && backupReferencePatch) return backupReferencePatch;
+    return primaryReferencePatch || referencePatch;
+}
+function getFallbackReferencePatch() {
+    if (activeRefIsBackup) return primaryReferencePatch || referencePatch;
+    return backupReferencePatch;
+}
+function loadSavedReferencePatches() {
+    try {
+        if (files.exists(REF_PRIMARY_PATH) && files.exists(REF_BACKUP_PATH)) {
+            var p1 = images.read(REF_PRIMARY_PATH);
+            var p2 = images.read(REF_BACKUP_PATH);
+            if (p1 && p2) {
+                if (primaryReferencePatch) { try { primaryReferencePatch.recycle(); } catch (e) {} }
+                if (backupReferencePatch) { try { backupReferencePatch.recycle(); } catch (e) {} }
+                primaryReferencePatch = p1;
+                backupReferencePatch = p2;
+                referencePatch = primaryReferencePatch;
+                activeRefIsBackup = false;
+                log('[主田基准图] 已加载永久保存的主/备右鸡舍参考图（默认优先比对主参考图）');
+                return true;
+            }
+            if (p1) { try { p1.recycle(); } catch (e) {} }
+            if (p2) { try { p2.recycle(); } catch (e) {} }
+        }
+    } catch (e) {
+        log('[主田基准图] 加载历史参考图失败: ' + e);
+    }
+    return false;
+}
+
 function captureReferencePatch() {
+    if (primaryReferencePatch) {
+        referencePatch = primaryReferencePatch;
+        return;
+    }
     var img = safeCaptureScreen();
     if (!img) return;
-    if (referencePatch) referencePatch.recycle();
-    referencePatch = images.clip(img, REF_REGION[0], REF_REGION[1], REF_REGION[2], REF_REGION[3]);
+    primaryReferencePatch = images.clip(img, REF_REGION[0], REF_REGION[1], REF_REGION[2], REF_REGION[3]);
+    referencePatch = primaryReferencePatch;
     img.recycle();
     log('[主田基准图] 已采集中心画面基准图');
 }
@@ -714,9 +763,10 @@ function regionHasColorNear(img, cx, cy, radius, targetColor, tolerance, minPixe
 }
 
 // ================= 偏移检测 (DriftGuard) =================
-// 基准图当前相对原位的偏移（像素）。找不到或坐标系异常返回 null
+// 基准图当前相对原位的偏移（像素）。先比对当前优先参考图，失败时再比对另一张；命中备用则自动互换主备。找不到返回 null
 function getReferenceOffset(img) {
-    if (!referencePatch || !img) return null;
+    var activePatch = getActiveReferencePatch();
+    if (!activePatch || !img) return null;
     try {
         var searchRegion = [
             Math.max(0, REF_REGION[0] - DRIFT_SEARCH_MARGIN),
@@ -724,7 +774,18 @@ function getReferenceOffset(img) {
             REF_REGION[2] + DRIFT_SEARCH_MARGIN * 2,
             REF_REGION[3] + DRIFT_SEARCH_MARGIN * 2
         ];
-        var pt = images.findImage(img, referencePatch, { region: searchRegion, threshold: 0.8 });
+        var pt = images.findImage(img, activePatch, { region: searchRegion, threshold: 0.8 });
+        if (!pt) {
+            var fallbackPatch = getFallbackReferencePatch();
+            if (fallbackPatch) {
+                var ptAlt = images.findImage(img, fallbackPatch, { region: searchRegion, threshold: 0.8 });
+                if (ptAlt) {
+                    activeRefIsBackup = !activeRefIsBackup;
+                    log('[基准图切换] 检测到右鸡舍旋转，已切换为' + (activeRefIsBackup ? '备用参考图' : '主参考图') + '优先比对');
+                    pt = ptAlt;
+                }
+            }
+        }
         if (!pt) return null;
         var dx = pt.x - REF_REGION[0], dy = pt.y - REF_REGION[1];
         if (Math.abs(dx) > DRIFT_SEARCH_MARGIN + 10 || Math.abs(dy) > DRIFT_SEARCH_MARGIN + 10) return null;
@@ -740,8 +801,13 @@ function isOffsetTooBig(off) {
 function diagnoseReferenceMiss(tag, img) {
     try {
         DriftGuard.saveDebugImg(img, tag);
-        if (!referencePatch) return;
-        var pt = images.findImage(img, referencePatch, { threshold: 0.8 });
+        var activePatch = getActiveReferencePatch();
+        if (!activePatch) return;
+        var pt = images.findImage(img, activePatch, { threshold: 0.8 });
+        if (!pt) {
+            var fallbackPatch = getFallbackReferencePatch();
+            if (fallbackPatch) pt = images.findImage(img, fallbackPatch, { threshold: 0.8 });
+        }
         if (pt) {
             log('[回中诊断] ' + tag + '：整屏能找到基准图，偏移 dx=' + (pt.x - REF_REGION[0]) + ' dy=' + (pt.y - REF_REGION[1]));
         } else {
@@ -778,7 +844,8 @@ var DriftGuard = {
     suspected: false,
     reset: function () { this.suspected = false; },
     matchReference: function (img) {
-        if (!referencePatch) return true;
+        var activePatch = getActiveReferencePatch();
+        if (!activePatch || !img) return true;
         try {
             var searchRegion = [
                 Math.max(0, REF_REGION[0] - DRIFT_SEARCH_MARGIN),
@@ -786,11 +853,24 @@ var DriftGuard = {
                 REF_REGION[2] + DRIFT_SEARCH_MARGIN * 2,
                 REF_REGION[3] + DRIFT_SEARCH_MARGIN * 2
             ];
-            var pt = images.findImage(img, referencePatch, {
+            var pt = images.findImage(img, activePatch, {
                 region: searchRegion,
                 threshold: 0.8
             });
-            return pt !== null;
+            if (pt !== null) return true;
+            var fallbackPatch = getFallbackReferencePatch();
+            if (fallbackPatch) {
+                var ptAlt = images.findImage(img, fallbackPatch, {
+                    region: searchRegion,
+                    threshold: 0.8
+                });
+                if (ptAlt !== null) {
+                    activeRefIsBackup = !activeRefIsBackup;
+                    log('[基准图切换] 检测到右鸡舍旋转，已切换为' + (activeRefIsBackup ? '备用参考图' : '主参考图') + '优先比对');
+                    return true;
+                }
+            }
+            return false;
         } catch (e) {
             return true;
         }
@@ -1389,9 +1469,9 @@ function isRiceRoundNow() {
     return (mainPlantedCrop === 'rice' || currentCrop === 'rice');
 }
 
-// 气泡点击后若检测到画面偏移：先点SafeClose，再执行三步断线重连回中直到对上中心画面，不碰中心地块菜单
+// 气泡点击后若检测到画面偏移：先执行最多10次常规三步回中，若仍失败则触发最多10次断网回中，再失败则暂停脚本
 function recenterCenterOnlyAfterBubbleDrift(reasonLabel) {
-    log('[气泡防偏] ' + reasonLabel + '：检测到点气泡后画面偏移，先双指内缩解卡+点SafeClose再三步回中');
+    log('[气泡防偏] ' + reasonLabel + '：检测到点气泡后画面偏移，先双指内缩解卡+点SafeClose再三步回中（最多10次）');
     pinchInScreen(350);
     sleepWithHeartbeat(500);
     clickSafeClose();
@@ -1399,8 +1479,9 @@ function recenterCenterOnlyAfterBubbleDrift(reasonLabel) {
     var attempt = 0;
     var prevAttemptPatch = null;
     var needRandomDrag = false;
+    var recovered = false;
     try {
-        while (true) {
+        while (attempt < MAX_NORMAL_RECOVER) {
             attempt++;
             renewLock();
             if (attempt > 1) {
@@ -1452,6 +1533,7 @@ function recenterCenterOnlyAfterBubbleDrift(reasonLabel) {
                     imgCheck.recycle();
                     log('[气泡防偏] 第' + attempt + '次三步回中成功' + (offOk ? '（偏移 ' + offOk[0] + ',' + offOk[1] + '）' : ''));
                     DriftGuard.reset();
+                    recovered = true;
                     break;
                 }
                 if (prevAttemptPatch) {
@@ -1474,6 +1556,52 @@ function recenterCenterOnlyAfterBubbleDrift(reasonLabel) {
             prevAttemptPatch.recycle();
             prevAttemptPatch = null;
         }
+    }
+
+    if (!recovered) {
+        log('[断网回中] 气泡防偏常规回中连续' + MAX_NORMAL_RECOVER + '次失败，疑似卡在开始界面或单机界面，启动断网回中机制（最多' + MAX_OFFLINE_RECOVER + '次）');
+        for (var offAttempt = 1; offAttempt <= MAX_OFFLINE_RECOVER; offAttempt++) {
+            renewLock();
+            log('[断网回中] 第' + offAttempt + '/' + MAX_OFFLINE_RECOVER + '次：点击[' + OFFLINE_ENTRY_BTN[0] + ',' + OFFLINE_ENTRY_BTN[1] + ']并等待20秒');
+            click(OFFLINE_ENTRY_BTN[0], OFFLINE_ENTRY_BTN[1]);
+            sleepWithHeartbeat(OFFLINE_WAIT_AFTER_ENTRY_MS);
+
+            click(CONFIG.exitGameBtn[0], CONFIG.exitGameBtn[1]);
+            sleepWithHeartbeat(OFFLINE_WAIT_AFTER_EXIT_MS);
+
+            click(CONFIG.lobbyEnterFarmBtn[0], CONFIG.lobbyEnterFarmBtn[1]);
+            sleepWithHeartbeat(8000);
+
+            while (handleStationScreenIfPresent()) {
+                click(CONFIG.exitGameBtn[0], CONFIG.exitGameBtn[1]);
+                sleepWithHeartbeat(8000);
+                click(CONFIG.lobbyEnterFarmBtn[0], CONFIG.lobbyEnterFarmBtn[1]);
+                sleepWithHeartbeat(8000);
+            }
+
+            click(CONFIG.noticeBoardRecenterBtn[0], CONFIG.noticeBoardRecenterBtn[1]);
+            sleepWithHeartbeat(4500);
+            clickSafeClose();
+            sleepWithHeartbeat(500);
+
+            var imgOff = safeCaptureScreen();
+            if (imgOff) {
+                var okOff = DriftGuard.matchReference(imgOff);
+                if (okOff) {
+                    var offVec = getReferenceOffset(imgOff);
+                    imgOff.recycle();
+                    log('[断网回中] 第' + offAttempt + '次断网回中成功' + (offVec ? '（偏移 ' + offVec[0] + ',' + offVec[1] + '）' : ''));
+                    DriftGuard.reset();
+                    recovered = true;
+                    break;
+                }
+                imgOff.recycle();
+            }
+        }
+    }
+
+    if (!recovered) {
+        pauseScriptOnOffset('[断网回中] 常规回中10次与断网回中10次均未成功，已自动暂停脚本');
     }
 }
 
@@ -1946,8 +2074,9 @@ function blindExitReenterAndRecenter(reasonLabel) {
     var attempt = 0;
     var prevAttemptPatch = null;
     var needRandomDrag = false;
+    var recovered = false;
     try {
-        while (true) {
+        while (attempt < MAX_NORMAL_RECOVER) {
             attempt++;
             renewLock();
             if (attempt > 1) {
@@ -2001,6 +2130,7 @@ function blindExitReenterAndRecenter(reasonLabel) {
                     imgCheck.recycle();
                     log('[盲点回中] 第' + attempt + '次尝试成功对上中心画面！' + (offOk ? '（偏移 ' + offOk[0] + ',' + offOk[1] + '）' : ''));
                     DriftGuard.reset();
+                    recovered = true;
                     break;
                 }
                 if (prevAttemptPatch) {
@@ -2023,6 +2153,53 @@ function blindExitReenterAndRecenter(reasonLabel) {
             prevAttemptPatch.recycle();
             prevAttemptPatch = null;
         }
+    }
+
+    if (!recovered) {
+        log('[断网回中] 常规盲点回中连续' + MAX_NORMAL_RECOVER + '次失败，疑似卡在开始界面或单机界面，启动断网回中机制（最多' + MAX_OFFLINE_RECOVER + '次）');
+        for (var offAttempt = 1; offAttempt <= MAX_OFFLINE_RECOVER; offAttempt++) {
+            renewLock();
+            log('[断网回中] 第' + offAttempt + '/' + MAX_OFFLINE_RECOVER + '次：点击[' + OFFLINE_ENTRY_BTN[0] + ',' + OFFLINE_ENTRY_BTN[1] + ']并等待20秒');
+            click(OFFLINE_ENTRY_BTN[0], OFFLINE_ENTRY_BTN[1]);
+            sleepWithHeartbeat(OFFLINE_WAIT_AFTER_ENTRY_MS);
+
+            click(CONFIG.exitGameBtn[0], CONFIG.exitGameBtn[1]);
+            sleepWithHeartbeat(OFFLINE_WAIT_AFTER_EXIT_MS);
+
+            click(CONFIG.lobbyEnterFarmBtn[0], CONFIG.lobbyEnterFarmBtn[1]);
+            sleepWithHeartbeat(8000);
+
+            while (handleStationScreenIfPresent()) {
+                log('[驿站水域检测] 驿站收货完成，重新点右上角退出再进屯田以恢复正常布告栏定位');
+                click(CONFIG.exitGameBtn[0], CONFIG.exitGameBtn[1]);
+                sleepWithHeartbeat(8000);
+                click(CONFIG.lobbyEnterFarmBtn[0], CONFIG.lobbyEnterFarmBtn[1]);
+                sleepWithHeartbeat(8000);
+            }
+
+            click(CONFIG.noticeBoardRecenterBtn[0], CONFIG.noticeBoardRecenterBtn[1]);
+            sleepWithHeartbeat(4500);
+            clickSafeClose();
+            sleepWithHeartbeat(500);
+
+            var imgOff = safeCaptureScreen();
+            if (imgOff) {
+                var okOff = DriftGuard.matchReference(imgOff);
+                if (okOff) {
+                    var offVec = getReferenceOffset(imgOff);
+                    imgOff.recycle();
+                    log('[断网回中] 第' + offAttempt + '次断网回中成功对上中心画面！' + (offVec ? '（偏移 ' + offVec[0] + ',' + offVec[1] + '）' : ''));
+                    DriftGuard.reset();
+                    recovered = true;
+                    break;
+                }
+                imgOff.recycle();
+            }
+        }
+    }
+
+    if (!recovered) {
+        pauseScriptOnOffset('[断网回中] 常规回中10次与断网回中10次均未成功回到中心，已自动暂停脚本');
     }
 
     if (!isCropReadyNow()) {
@@ -2095,8 +2272,9 @@ function recoverPureFertileFromDrift() {
     var attempt = 0;
     var prevAttemptPatch = null;
     var needRandomDrag = false;
+    var recovered = false;
     try {
-        while (true) {
+        while (attempt < MAX_NORMAL_RECOVER) {
             attempt++;
             renewLock();
             if (attempt > 1) {
@@ -2147,6 +2325,7 @@ function recoverPureFertileFromDrift() {
                 if (ok) {
                     imgCheck.recycle();
                     toastLog("已成功重返良田！");
+                    recovered = true;
                     break;
                 }
                 if (prevAttemptPatch) {
@@ -2167,6 +2346,59 @@ function recoverPureFertileFromDrift() {
             prevAttemptPatch.recycle();
             prevAttemptPatch = null;
         }
+    }
+
+    if (!recovered) {
+        log('[良田断网回中] 常规回良田连续' + MAX_NORMAL_RECOVER + '次失败，启动断网回中机制（最多' + MAX_OFFLINE_RECOVER + '次）');
+        for (var offAttempt = 1; offAttempt <= MAX_OFFLINE_RECOVER; offAttempt++) {
+            renewLock();
+            log('[良田断网回中] 第' + offAttempt + '/' + MAX_OFFLINE_RECOVER + '次：点击[' + OFFLINE_ENTRY_BTN[0] + ',' + OFFLINE_ENTRY_BTN[1] + ']并等待20秒');
+            click(OFFLINE_ENTRY_BTN[0], OFFLINE_ENTRY_BTN[1]);
+            sleepWithHeartbeat(OFFLINE_WAIT_AFTER_ENTRY_MS);
+
+            click(CONFIG.exitGameBtn[0], CONFIG.exitGameBtn[1]);
+            sleepWithHeartbeat(OFFLINE_WAIT_AFTER_EXIT_MS);
+
+            click(CONFIG.lobbyEnterFarmBtn[0], CONFIG.lobbyEnterFarmBtn[1]);
+            sleepWithHeartbeat(8000);
+
+            while (handleStationScreenIfPresent()) {
+                click(CONFIG.exitGameBtn[0], CONFIG.exitGameBtn[1]);
+                sleepWithHeartbeat(8000);
+                click(CONFIG.lobbyEnterFarmBtn[0], CONFIG.lobbyEnterFarmBtn[1]);
+                sleepWithHeartbeat(8000);
+            }
+
+            click(CONFIG.noticeBoardRecenterBtn[0], CONFIG.noticeBoardRecenterBtn[1]);
+            sleepWithHeartbeat(4500);
+            clickSafeClose();
+            sleepWithHeartbeat(500);
+
+            click(FERTILE.ENTER_BTN[0], FERTILE.ENTER_BTN[1]);
+            sleepWithHeartbeat(1000);
+            if (fertileFieldReadyAt > Date.now()) {
+                clickFertileSafeClose();
+                sleep(FERTILE.STEP_GAP_MS);
+                click(CONFIG.CENTER_TILE[0], CONFIG.CENTER_TILE[1]);
+            }
+
+            pausableSleep(2000);
+            var imgOff = safeCaptureScreen();
+            if (imgOff) {
+                var okOff = matchFertileReference(imgOff);
+                if (okOff) {
+                    imgOff.recycle();
+                    toastLog("断网恢复后已成功重返良田！");
+                    recovered = true;
+                    break;
+                }
+                imgOff.recycle();
+            }
+        }
+    }
+
+    if (!recovered) {
+        pauseScriptOnOffset('[良田断网回中] 常规10次与断网10次均未成功重返良田，已自动暂停脚本');
     }
 }
 
@@ -3224,8 +3456,11 @@ function resetAllTimersToZero() {
     pendingMenuAlreadyOpen = false;
     centerTouched = false;
 
-    // 6. 清空旧基准图，下次点▶时重新采集当前画面作为新基准图（完全等同于重启脚本）
-    if (referencePatch) {
+    // 6. 保留永久主/备右鸡舍参考图，仅恢复默认优先比对主参考图；良田基准图重新采集
+    activeRefIsBackup = false;
+    if (primaryReferencePatch) {
+        referencePatch = primaryReferencePatch;
+    } else if (referencePatch) {
         try { referencePatch.recycle(); } catch (e) {}
         referencePatch = null;
     }
@@ -3400,6 +3635,37 @@ function calibratePoint(promptText) {
     sleep(300);
     return result;
 }
+function waitForTopLeftConfirmAndCaptureRef(promptTitle, promptDesc, savePath) {
+    waitForLandscape();
+    sleep(300);
+    var confirmWin = floaty.window(
+        <vertical bg="#CC222222" padding="10" w="wrap_content" h="wrap_content">
+            <text id="titleTxt" text="" textColor="#FFD54F" textSize="14sp" marginBottom="4"/>
+            <text id="descTxt" text="" textColor="#FFFFFF" textSize="12sp" maxWidth="260" marginBottom="8"/>
+            <button id="btn" text="确定" textSize="15sp" bg="#4CAF50" textColor="#FFFFFF" w="130" h="44"/>
+        </vertical>
+    );
+    confirmWin.setPosition(30, 30);
+    confirmWin.titleTxt.post(function () { confirmWin.titleTxt.setText(promptTitle); });
+    confirmWin.descTxt.post(function () { confirmWin.descTxt.setText(promptDesc); });
+    toastLog(promptDesc);
+    var clicked = false;
+    confirmWin.btn.click(function () {
+        clicked = true;
+    });
+    while (!clicked) sleep(150);
+    confirmWin.close();
+    sleep(350);
+    var img = safeCaptureScreen();
+    if (!img) return null;
+    var patch = images.clip(img, REF_REGION[0], REF_REGION[1], REF_REGION[2], REF_REGION[3]);
+    img.recycle();
+    if (patch && savePath) {
+        try { images.save(patch, savePath); } catch (e) {}
+    }
+    return patch;
+}
+
 function calibrateAndVerify(promptText) {
     while (true) {
         var pos = calibratePoint(promptText);
@@ -3938,16 +4204,19 @@ if (!checkPermission) {
     releaseLock(); exit();
 }
 sleep(800);
-if (chickenCalibrated || ranchCalibrated || fertileCalibrated) {
+if (chickenCalibrated || ranchCalibrated || fertileCalibrated || refCalibrated) {
     var skipCalib = dialogs.confirm(
         "检测到已有校准数据",
-        "是否直接跳过校准开始挂机？\n【确定】直接使用历史坐标\n【取消】重新校准全部坐标"
+        "是否直接跳过校准开始挂机？\n【确定】直接使用历史坐标与参考图\n【取消】重新校准全部坐标与参考图"
     );
     if (!skipCalib) {
         calibStorage.clear();
         chickenCalibrated = false;
         ranchCalibrated = false;
         fertileCalibrated = false;
+        refCalibrated = false;
+        try { files.remove(REF_PRIMARY_PATH); } catch (e) {}
+        try { files.remove(REF_BACKUP_PATH); } catch (e) {}
         sleep(500);
     }
 }
@@ -3967,8 +4236,34 @@ if ((AUTO_OPTS.ranch || MANUAL_OPTS.ranch) && !ranchCalibrated) {
     calibStorage.put('milkBtn', CONFIG.milkSellBtn);
     calibStorage.put('ranchCalibrated', true);
 }
+if (refCalibrated) {
+    if (!loadSavedReferencePatches()) {
+        refCalibrated = false;
+    }
+}
+if (!refCalibrated) {
+    if (primaryReferencePatch) { try { primaryReferencePatch.recycle(); } catch (e) {} primaryReferencePatch = null; }
+    if (backupReferencePatch) { try { backupReferencePatch.recycle(); } catch (e) {} backupReferencePatch = null; }
+    primaryReferencePatch = waitForTopLeftConfirmAndCaptureRef(
+        "采集主参考图 (1/2)",
+        "请将视角定位到中间土地，确认画面干净无弹窗后，点击【确定】截取右鸡舍第一张“主参考图”。",
+        REF_PRIMARY_PATH
+    );
+    backupReferencePatch = waitForTopLeftConfirmAndCaptureRef(
+        "采集备用参考图 (2/2)",
+        "请旋转一下右鸡舍并回到中间视角，然后点击【确定】截取右鸡舍第二张“备用参考图”。",
+        REF_BACKUP_PATH
+    );
+    referencePatch = primaryReferencePatch;
+    activeRefIsBackup = false;
+    if (primaryReferencePatch && backupReferencePatch) {
+        refCalibrated = true;
+        calibStorage.put('refCalibrated', true);
+    }
+    dialogs.alert("参考图采集完成", "请重新旋转右鸡舍至与主参考图一致，并去良田确定坐标。");
+}
 if (!fertileCalibrated) {
-    FERTILE.SAFE_CLOSE = calibrateAndVerify("进入良田界面，把红十字拖到良田空白位置（用于消除弹窗），再点\"确定这里\"");
+    FERTILE.SAFE_CLOSE = calibrateAndVerify("请确认右鸡舍已转回与主参考图一致，然后进入良田界面，把红十字拖到良田空白位置（用于消除弹窗），再点\"确定这里\"");
     fertileCalibrated = true;
     calibStorage.put('fertileSafeClose', FERTILE.SAFE_CLOSE);
     calibStorage.put('fertileCalibrated', true);
