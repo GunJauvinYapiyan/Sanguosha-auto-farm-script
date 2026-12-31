@@ -3,6 +3,15 @@
 **重要修改说明**
 针对布告栏定位失效问题做得紧急修改，开头要求玩家多次进出游戏定位到布告栏位置，并获得仓库截图，之后仓库不要旋转！每次进入游戏检测仓库截图来确定是否成功回到布告栏，以完成后续的回中操作。动作总共循环50次，每10次失败，会通过连续截图去查是否出现断网，之后会按照下面说明先进入游戏，再开始上面的点击循环，直到正常回中。
 
+针对雪球活动按钮位置变化的修改，将x坐标集体左移50：
+控制面板29,30行：
+FERTILE_REF_P2: [1823, 273],      // 良田视角左鸡舍屋顶参考框右下角
+BUILDING_ENTER_X_OFFSET: -50      // 建筑进入按钮X统一偏移（左移填负数，恢复原位填0）
+
+198,199行：
+CONFIG.caneSeedIcon = CONFIG.sickleIcon;
+['enter_FT','enter_FB','enter_CL','enter_CR','enter_R1','enter_R2','enter_CHOP','warehouseConfirmBtn'].forEach(function(k){ CONFIG[k][0] += PANEL.BUILDING_ENTER_X_OFFSET; });
+
 ---
 
 **Auto火力种田王 V5.0beta（双良田版） 更新说明**
