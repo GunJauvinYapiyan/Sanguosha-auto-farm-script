@@ -26,7 +26,8 @@ var PANEL = {
     BUBBLE_POLL_SEC: 5,               // 气泡检测间隔秒数
     LOBBY_ENTER_FARM_BTN: [215, 645], // 屯田回城坐标
     FERTILE_REF_P1: [1747, 240],      // 良田视角左鸡舍屋顶参考框左上角
-    FERTILE_REF_P2: [1823, 273]       // 良田视角左鸡舍屋顶参考框右下角
+    FERTILE_REF_P2: [1823, 273],      // 良田视角左鸡舍屋顶参考框右下角
+    BUILDING_ENTER_X_OFFSET: -50      // 建筑进入按钮X统一偏移（左移填负数，恢复原位填0）
 };
 
 // ================= 调试截图与实例锁 =================
@@ -195,6 +196,7 @@ var CONFIG = {
     sickleMenuRegion: [1100, 750, 240, 240]
 };
 CONFIG.caneSeedIcon = CONFIG.sickleIcon;
+['enter_FT','enter_FB','enter_CL','enter_CR','enter_R1','enter_R2','enter_CHOP','warehouseConfirmBtn'].forEach(function(k){ CONFIG[k][0] += PANEL.BUILDING_ENTER_X_OFFSET; });
 
 var PARAMS = {
     wheat:   { topY: 151, bottomY: 926, shrink: 90, shrink2: 55, hook1: [241, 575], hook2: [668, 815], icon: CONFIG.seedIcon,        loop1Ms: 36, loop2Ms: 17, loop3Ms: 15 },
